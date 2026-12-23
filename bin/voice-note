@@ -1,0 +1,84 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+NOTES_DIR="$HOME/voice-notes"
+SCRIPTS_DIR="$NOTES_DIR/scripts"
+STATE_FILE="$NOTES_DIR/.state.json"
+LATEST_LINK="$NOTES_DIR/latest.wav"
+LATEST_STUDIO_LINK="$SCRIPTS_DIR/latest.wav"
+
+send_cmd() {
+  local cmd="$1"
+  /usr/bin/swift -e "
+import Foundation
+DistributedNotificationCenter.default().postNotificationName(
+    Notification.Name(\"com.skye.voicenote.command\"),
+    object: \"$cmd\",
+    userInfo: nil,
+    deliverImmediately: true
+)
+"
+}
+
+usage() {
+  cat <<'EOF'
+Usage: voice-note <command>
+
+Commands:
+  latest [--studio]  Print resolved path to the latest voice note (or studio script) WAV
+  status             Print current VoiceNote recorder JSON state
+  toggle             Toggle start/pause/resume recording
+  pause              Pause active recording
+  resume             Start or resume recording
+  finish             Seal current recording and copy .wav file to clipboard
+  copy               Copy latest .wav file to clipboard (without sealing)
+  studio             Switch to Studio mode (48 kHz / 24-bit -> ~/voice-notes/scripts/)
+  voicenote          Switch to Voice Note mode (16 kHz / 16-bit -> ~/voice-notes/)
+  discard            Discard current unsealed recording
+  open               Open active recordings folder in Finder
+  list [--studio]    List recorded WAV files (newest first)
+EOF
+}
+
+cmd="${1:-status}"
+case "$cmd" in
+  latest)
+    target="$LATEST_LINK"
+    if [[ "${2:-}" == "--studio" ]]; then
+      target="$LATEST_STUDIO_LINK"
+    fi
+    if [[ -e "$target" ]]; then
+      python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$target"
+    else
+      echo "No recording yet ($target not found)" >&2
+      exit 1
+    fi
+    ;;
+  status)
+    if [[ -f "$STATE_FILE" ]]; then
+      cat "$STATE_FILE"
+    else
+      echo '{"state":"not_running"}'
+    fi
+    ;;
+  toggle|pause|resume|start|finish|copy|discard|open|studio|voicenote)
+    send_cmd "$cmd"
+    ;;
+  list)
+    dir="$NOTES_DIR"
+    if [[ "${2:-}" == "--studio" ]]; then
+      dir="$SCRIPTS_DIR"
+    fi
+    if [[ -d "$dir" ]]; then
+      ls -lt "$dir"/*.wav 2>/dev/null | grep -v 'latest\.wav' || true
+    fi
+    ;;
+  -h|--help|help)
+    usage
+    ;;
+  *)
+    echo "Unknown command: $cmd" >&2
+    usage >&2
+    exit 2
+    ;;
+esac

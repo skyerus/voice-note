@@ -216,3 +216,25 @@ struct RecordingProfileAndWavTests {
         #expect(RecordingProfile.shortMicDisplayName("Focusrite Scarlett 2i2 USB Audio", isBuiltIn: false) == "Focusrite Scarl…")
     }
 }
+
+@Suite("SoundSynthesizer")
+struct SoundSynthesizerTests {
+    @Test("All 4 custom cues render valid click-free 48kHz 16-bit WAV buffers")
+    func allCuesValid() {
+        for kind in SoundCueKind.allCases {
+            let samples = SoundSynthesizer.renderSamples(kind)
+            #expect(samples.count > 4000)
+            // Zero click at start and end edges
+            #expect(abs(samples.first ?? 1) < 0.005)
+            #expect(abs(samples.last ?? 1) < 0.005)
+            // Audible peak without clipping
+            let peak = samples.map { abs($0) }.max() ?? 0
+            #expect(peak > 0.45 && peak < 0.90)
+
+            let wav = SoundSynthesizer.renderWAV(kind)
+            #expect(wav.count == 44 + samples.count * 2)
+            #expect(String(data: wav[0..<4], encoding: .ascii) == "RIFF")
+            #expect(String(data: wav[8..<12], encoding: .ascii) == "WAVE")
+        }
+    }
+}

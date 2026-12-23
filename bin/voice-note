@@ -34,6 +34,7 @@ Commands:
   copy               Copy latest .wav file to clipboard (without sealing)
   studio             Switch to Studio mode (48 kHz / 24-bit -> ~/voice-notes/scripts/)
   voicenote          Switch to Voice Note mode (16 kHz / 16-bit -> ~/voice-notes/)
+  preview-sounds     Audition VoiceNote's custom Start/Pause/Finish/Error cues
   discard            Discard current unsealed recording
   open               Open active recordings folder in Finder
   list [--studio]    List recorded WAV files (newest first)
@@ -61,7 +62,7 @@ case "$cmd" in
       echo '{"state":"not_running"}'
     fi
     ;;
-  toggle|pause|resume|start|finish|copy|discard|open|studio|voicenote)
+  toggle|pause|resume|start|finish|copy|discard|open|studio|voicenote|preview-sounds)
     send_cmd "$cmd"
     ;;
   list)

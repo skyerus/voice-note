@@ -17,6 +17,7 @@ Tap Right ⌘+⇧  ──▶  Appends to ~/voice-notes/latest.wav  ──▶  2�
 - `Right ⌥` and all left-side modifiers are excluded so dictation hotkeys like Superwhisper stay untouched.
 - Pausing stops `AVCaptureSession` completely (releasing the mic so Bluetooth/headphone playback stays full quality) and flushes a valid 44-byte RIFF/WAVE header immediately.
 - Resuming appends a 250 ms silence gap before the next segment.
+- Uses custom synthesized cues (rising fifth on start, mirror falling fifth on pause, 3-note crystal triad on finish & copy, muted low double-knock on error/discard) rather than macOS system alert sounds.
 
 ## Recording Modes
 

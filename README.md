@@ -15,7 +15,7 @@ Tap Right ⌘+⇧  ──▶  Appends to ~/voice-notes/latest.wav  ──▶  2�
 
 - Pressing any regular key or mouse button while holding the modifiers cancels the chord (`Right ⌘+⇧+Z` never misfires).
 - `Right ⌥` and all left-side modifiers are excluded so dictation hotkeys like Superwhisper stay untouched.
-- Pausing tears down `AVAudioEngine` completely (releasing the mic so Bluetooth/headphone playback stays full quality) and flushes a valid 44-byte RIFF/WAVE header immediately.
+- Pausing stops `AVCaptureSession` completely (releasing the mic so Bluetooth/headphone playback stays full quality) and flushes a valid 44-byte RIFF/WAVE header immediately.
 - Resuming appends a 250 ms silence gap before the next segment.
 
 ## Recording Modes

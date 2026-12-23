@@ -133,6 +133,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case "voicenote":
             lastErrorMessage = nil
             recorder.setProfile(.voiceNote)
+        case "preview-sounds":
+            sounds.previewAll()
         default:
             break
         }
@@ -162,7 +164,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 return
             }
 
-            let delayNs: UInt64 = self.sounds.isEnabled ? 95_000_000 : 0
+            let delayNs: UInt64 = self.sounds.isEnabled ? 145_000_000 : 0
             self.sounds.playStart()
 
             self.pendingStartTask = Task { @MainActor [weak self] in
@@ -253,6 +255,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func toggleSoundCues() {
         sounds.isEnabled.toggle()
+    }
+
+    @objc private func previewSoundCues() {
+        sounds.previewAll()
     }
 
     @objc private func grantInputMonitoring() {
@@ -616,6 +622,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         soundItem.target = self
         soundItem.state = sounds.isEnabled ? .on : .off
         menu.addItem(soundItem)
+
+        let previewSoundsItem = NSMenuItem(title: "Preview Sound Cues", action: #selector(previewSoundCues), keyEquivalent: "")
+        previewSoundsItem.target = self
+        menu.addItem(previewSoundsItem)
 
         let quitItem = NSMenuItem(title: "Quit VoiceNote", action: #selector(quitApp), keyEquivalent: "q")
         quitItem.target = self

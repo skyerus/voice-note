@@ -215,6 +215,171 @@ struct RecordingProfileAndWavTests {
         #expect(RecordingProfile.shortMicDisplayName("Alex’s AirPods Pro", isBuiltIn: false) == "AirPods Pro")
         #expect(RecordingProfile.shortMicDisplayName("Focusrite Scarlett 2i2 USB Audio", isBuiltIn: false) == "Focusrite Scarl…")
     }
+
+    private func makeChunk(_ id: String, payload: Data) -> Data {
+        var chunk = Data()
+        chunk.append(contentsOf: id.utf8)
+        var sizeLE = UInt32(payload.count).littleEndian
+        withUnsafeBytes(of: &sizeLE) { chunk.append(contentsOf: $0) }
+        chunk.append(payload)
+        if payload.count % 2 == 1 {
+            chunk.append(0)
+        }
+        return chunk
+    }
+
+    private func makeRIFFWave(chunks: [Data]) -> Data {
+        var body = Data("WAVE".utf8)
+        for c in chunks {
+            body.append(c)
+        }
+        var out = Data("RIFF".utf8)
+        var riffSizeLE = UInt32(body.count).littleEndian
+        withUnsafeBytes(of: &riffSizeLE) { out.append(contentsOf: $0) }
+        out.append(body)
+        return out
+    }
+
+    private func makeFmtPayload(
+        audioFormat: UInt16 = 1,
+        channels: UInt16,
+        sampleRate: UInt32,
+        bitsPerSample: UInt16,
+        extraBytes: Data = Data()
+    ) -> Data {
+        let blockAlign = channels * (bitsPerSample / 8)
+        let byteRate = sampleRate * UInt32(blockAlign)
+        var d = Data()
+        func appendLE<T: FixedWidthInteger>(_ v: T) {
+            var le = v.littleEndian
+            withUnsafeBytes(of: &le) { d.append(contentsOf: $0) }
+        }
+        appendLE(audioFormat)
+        appendLE(channels)
+        appendLE(sampleRate)
+        appendLE(byteRate)
+        appendLE(blockAlign)
+        appendLE(bitsPerSample)
+        d.append(extraBytes)
+        return d
+    }
+
+    @Test("readDurationSeconds walks RIFF chunks past JUNK, LIST, and odd-size chunk padding")
+    func readDurationWalksNonCanonicalChunks() throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("voicenote-chunk-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+
+        let junk = makeChunk("JUNK", payload: Data("abcde".utf8)) // 5 bytes -> odd + 1 pad byte
+        let fmt = makeChunk("fmt ", payload: makeFmtPayload(channels: 1, sampleRate: 16_000, bitsPerSample: 16))
+        let list = makeChunk("LIST", payload: Data("INFOINAM12345".utf8)) // 13 bytes -> odd + 1 pad byte
+        let data = makeChunk("data", payload: Data(count: 32_000)) // exactly 1.0s at 16 kHz / 16-bit mono
+
+        let url = tmpDir.appendingPathComponent("list-junk.wav")
+        try makeRIFFWave(chunks: [junk, fmt, list, data]).write(to: url)
+
+        #expect(abs(WavAppender.readDurationSeconds(url: url) - 1.0) < 0.0001)
+    }
+
+    @Test("readDurationSeconds supports extended 40-byte WAVE_FORMAT_EXTENSIBLE fmt and fact chunks")
+    func readDurationExtendedFmt() throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("voicenote-extfmt-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+
+        // 40-byte WAVE_FORMAT_EXTENSIBLE fmt chunk (16 base + 24 extension bytes)
+        let fmt = makeChunk(
+            "fmt ",
+            payload: makeFmtPayload(
+                audioFormat: 0xFFFE,
+                channels: 1,
+                sampleRate: 48_000,
+                bitsPerSample: 24,
+                extraBytes: Data(count: 24)
+            )
+        )
+        let fact = makeChunk("fact", payload: Data(count: 4))
+        let data = makeChunk("data", payload: Data(count: 72_000)) // 0.5s at 48 kHz / 24-bit mono (144,000 B/s)
+
+        let url = tmpDir.appendingPathComponent("ext-fmt.wav")
+        try makeRIFFWave(chunks: [fmt, fact, data]).write(to: url)
+
+        #expect(abs(WavAppender.readDurationSeconds(url: url) - 0.5) < 0.0001)
+    }
+
+    @Test("readDurationSeconds accurately reads afconvert WAVs containing FLLR chunks")
+    func readDurationAfconvertFLLR() throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("voicenote-afconvert-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+
+        let srcURL = tmpDir.appendingPathComponent("src.wav")
+        let dstURL = tmpDir.appendingPathComponent("afconverted.wav")
+        let appender = try WavAppender(fileURL: srcURL, profile: .voiceNote)
+        try appender.appendPCMData(Data(count: 32_000)) // 1.0s at 16 kHz / 16-bit mono
+        try appender.close()
+
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/afconvert")
+        proc.arguments = ["-f", "WAVE", "-d", "LEI16@16000", "-c", "1", srcURL.path, dstURL.path]
+        try proc.run()
+        proc.waitUntilExit()
+        #expect(proc.terminationStatus == 0)
+
+        #expect(abs(WavAppender.readDurationSeconds(url: dstURL) - 1.0) < 0.001)
+    }
+
+    @Test("readDurationSeconds handles out-of-order data/fmt and rejects non-RIFF or truncated files safely")
+    func readDurationEdgeCases() throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("voicenote-edges-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+
+        // Out-of-order: data before fmt
+        let outOfOrderURL = tmpDir.appendingPathComponent("data-before-fmt.wav")
+        let dataChunk = makeChunk("data", payload: Data(count: 48_000)) // 1.5s at 32,000 B/s
+        let fmtChunk = makeChunk("fmt ", payload: makeFmtPayload(channels: 1, sampleRate: 16_000, bitsPerSample: 16))
+        try makeRIFFWave(chunks: [dataChunk, fmtChunk]).write(to: outOfOrderURL)
+        #expect(abs(WavAppender.readDurationSeconds(url: outOfOrderURL) - 1.5) < 0.0001)
+
+        // Non-RIFF file returns 0
+        let notWavURL = tmpDir.appendingPathComponent("not-a-wav.bin")
+        try Data(repeating: 0x41, count: 64).write(to: notWavURL)
+        #expect(WavAppender.readDurationSeconds(url: notWavURL) == 0)
+
+        // Short file (<12 bytes) returns 0
+        let shortURL = tmpDir.appendingPathComponent("short.wav")
+        try Data("RIFF".utf8).write(to: shortURL)
+        #expect(WavAppender.readDurationSeconds(url: shortURL) == 0)
+
+        // Truncated data chunk clamps to actual available bytes on disk
+        let truncatedURL = tmpDir.appendingPathComponent("truncated.wav")
+        var truncated = WavAppender.makeHeader(dataByteCount: 32_000, profile: .voiceNote)
+        truncated.append(Data(count: 16_000)) // only 0.5s present on disk
+        try truncated.write(to: truncatedURL)
+        #expect(abs(WavAppender.readDurationSeconds(url: truncatedURL) - 0.5) < 0.0001)
+    }
+
+    @Test("clampDataByteCount aligns >4 GiB RIFF size clamp to blockAlign for 16-bit and 24-bit profiles")
+    func clampDataByteCountAlignedToBlockAlign() {
+        let over4GiB: UInt64 = 5_000_000_000
+
+        let voiceMax = WavAppender.clampDataByteCount(over4GiB, profile: .voiceNote)
+        #expect(voiceMax <= UInt32.max - 36)
+        #expect(voiceMax % 2 == 0)
+        #expect(voiceMax == UInt32.max - 37)
+        #expect(WavAppender.clampDataByteCount(5, profile: .voiceNote) == 4)
+
+        let studioMax = WavAppender.clampDataByteCount(over4GiB, profile: .studio)
+        #expect(studioMax <= UInt32.max - 36)
+        #expect(studioMax % 3 == 0)
+        #expect(studioMax == UInt32.max - 36)
+        #expect(WavAppender.clampDataByteCount(7, profile: .studio) == 6)
+    }
 }
 
 @Suite("SoundSynthesizer")

@@ -73,10 +73,20 @@ public final class WavAppender {
         try appendPCMData(Data(count: byteCount))
     }
 
+    /// Clamps a PCM payload byte count to the maximum 32-bit RIFF/WAVE `data` chunk size
+    /// aligned down to a whole PCM frame (`blockAlign`), preventing odd/fractional frames at >4 GiB.
+    public static func clampDataByteCount(_ byteCount: UInt64, profile: RecordingProfile = .voiceNote) -> UInt32 {
+        let blockAlign = UInt64(max(1, UInt32(profile.channels) * profile.bytesPerSample))
+        let maxRiffData = UInt64(UInt32.max - 36)
+        let maxAligned = maxRiffData - (maxRiffData % blockAlign)
+        let clamped = min(byteCount, maxAligned)
+        return UInt32(clamped - (clamped % blockAlign))
+    }
+
     /// Rewrites the 44-byte RIFF/WAVE header in place and syncs to disk so the file is valid immediately.
     public func flushHeader() throws {
         guard let handle = fileHandle else { return }
-        let clampedDataBytes = UInt32(min(dataByteCount, UInt64(UInt32.max - 36)))
+        let clampedDataBytes = Self.clampDataByteCount(dataByteCount, profile: profile)
         try handle.seek(toOffset: 0)
         try handle.write(contentsOf: Self.makeHeader(dataByteCount: clampedDataBytes, profile: profile))
         try handle.seekToEnd()
@@ -112,17 +122,85 @@ public final class WavAppender {
         return header
     }
 
-    /// Reads duration directly from a WAV file's RIFF header (works for both 16 kHz/16-bit and 48 kHz/24-bit).
+    /// Reads duration directly from a WAV file by walking RIFF chunks (`fmt ` and `data`),
+    /// supporting `LIST`, `JUNK`, `FLLR`, extended `fmt ` headers, and odd-size chunk padding.
     public static func readDurationSeconds(url: URL) -> Double {
         guard let handle = try? FileHandle(forReadingFrom: url) else { return 0 }
         defer { try? handle.close() }
-        guard let header = try? handle.read(upToCount: Int(headerSize)), header.count == Int(headerSize) else {
+
+        guard let fileSize = try? handle.seekToEnd(), fileSize >= 12 else { return 0 }
+        guard (try? handle.seek(toOffset: 0)) != nil else { return 0 }
+        guard let riffHeader = try? handle.read(upToCount: 12), riffHeader.count == 12 else {
             return 0
         }
-        let byteRate = header.subdata(in: 28..<32).withUnsafeBytes { $0.load(as: UInt32.self).littleEndian }
-        let dataSize = header.subdata(in: 40..<44).withUnsafeBytes { $0.load(as: UInt32.self).littleEndian }
-        guard byteRate > 0 else { return 0 }
-        return Double(dataSize) / Double(byteRate)
+
+        let riffTag = Data("RIFF".utf8)
+        let waveTag = Data("WAVE".utf8)
+        guard riffHeader.prefix(4) == riffTag, riffHeader.dropFirst(8).prefix(4) == waveTag else {
+            return 0
+        }
+
+        let fmtTag = Data("fmt ".utf8)
+        let dataTag = Data("data".utf8)
+
+        var byteRate: UInt32?
+        var dataSize: UInt64?
+        var offset: UInt64 = 12
+
+        while offset + 8 <= fileSize {
+            guard (try? handle.seek(toOffset: offset)) != nil else { break }
+            guard let chunkHeader = try? handle.read(upToCount: 8), chunkHeader.count == 8 else {
+                break
+            }
+
+            let chunkID = chunkHeader.prefix(4)
+            let chunkSize = chunkHeader.withUnsafeBytes {
+                $0.loadUnaligned(fromByteOffset: 4, as: UInt32.self).littleEndian
+            }
+            let payloadOffset = offset + 8
+
+            if chunkID == fmtTag, chunkSize >= 16, payloadOffset + 16 <= fileSize {
+                if let fmtPayload = try? handle.read(upToCount: 16), fmtPayload.count == 16 {
+                    let parsedByteRate = fmtPayload.withUnsafeBytes {
+                        $0.loadUnaligned(fromByteOffset: 8, as: UInt32.self).littleEndian
+                    }
+                    if parsedByteRate > 0 {
+                        byteRate = parsedByteRate
+                    } else {
+                        let sampleRate = fmtPayload.withUnsafeBytes {
+                            $0.loadUnaligned(fromByteOffset: 4, as: UInt32.self).littleEndian
+                        }
+                        let blockAlign = fmtPayload.withUnsafeBytes {
+                            $0.loadUnaligned(fromByteOffset: 12, as: UInt16.self).littleEndian
+                        }
+                        let computed = UInt64(sampleRate) * UInt64(blockAlign)
+                        if computed > 0 && computed <= UInt64(UInt32.max) {
+                            byteRate = UInt32(computed)
+                        }
+                    }
+                }
+            } else if chunkID == dataTag {
+                let remaining = fileSize >= payloadOffset ? (fileSize - payloadOffset) : 0
+                dataSize = min(UInt64(chunkSize), remaining)
+            }
+
+            if byteRate != nil && dataSize != nil {
+                break
+            }
+
+            // RIFF chunks are word-aligned (even byte boundaries): odd chunk sizes include 1 pad byte.
+            let paddedSize = UInt64(chunkSize) + (UInt64(chunkSize) & 1)
+            let (nextOffset, overflow) = payloadOffset.addingReportingOverflow(paddedSize)
+            if overflow || nextOffset <= offset || nextOffset > fileSize {
+                break
+            }
+            offset = nextOffset
+        }
+
+        guard let validByteRate = byteRate, validByteRate > 0, let validDataSize = dataSize else {
+            return 0
+        }
+        return Double(validDataSize) / Double(validByteRate)
     }
 }
 

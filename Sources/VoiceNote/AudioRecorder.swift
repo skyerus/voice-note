@@ -28,18 +28,56 @@ public enum AudioRecorderError: LocalizedError {
 private final class SampleBufferWriter: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate, @unchecked Sendable {
     let queue = DispatchQueue(label: "com.skye.voicenote.capture", qos: .userInitiated)
 
+    private static let maxBufferedBytes = 2 * 1024 * 1024
+
     private var appender: WavAppender?
+    private var isBuffering = false
+    private var pendingBuffers: [Data] = []
+    private var pendingByteCount = 0
     private var lastFlushDate = Date.distantPast
 
-    func open(appender: WavAppender) {
+    func beginBuffering() {
         queue.sync {
+            self.appender = nil
+            self.isBuffering = true
+            self.pendingBuffers.removeAll(keepingCapacity: false)
+            self.pendingByteCount = 0
+        }
+    }
+
+    func discardBuffered() {
+        queue.sync {
+            self.isBuffering = false
+            self.pendingBuffers.removeAll(keepingCapacity: false)
+            self.pendingByteCount = 0
+            self.appender = nil
+        }
+    }
+
+    func openAndDrain(appender: WavAppender) throws -> Double {
+        try queue.sync {
+            self.isBuffering = false
+            let buffered = self.pendingBuffers
+            self.pendingBuffers.removeAll(keepingCapacity: false)
+            self.pendingByteCount = 0
+
+            for chunk in buffered {
+                try appender.appendPCMData(chunk)
+            }
+            if !buffered.isEmpty {
+                try appender.flushHeader()
+            }
             self.appender = appender
             self.lastFlushDate = Date()
+            return appender.durationSeconds
         }
     }
 
     func closeAndFlush() -> Double {
         queue.sync {
+            self.isBuffering = false
+            self.pendingBuffers.removeAll(keepingCapacity: false)
+            self.pendingByteCount = 0
             let duration = self.appender?.durationSeconds ?? 0
             try? self.appender?.close()
             self.appender = nil
@@ -52,7 +90,7 @@ private final class SampleBufferWriter: NSObject, AVCaptureAudioDataOutputSample
         didOutput sampleBuffer: CMSampleBuffer,
         from connection: AVCaptureConnection
     ) {
-        guard let appender else { return }
+        guard isBuffering || appender != nil else { return }
         guard let blockBuffer = CMSampleBufferGetDataBuffer(sampleBuffer) else { return }
 
         let totalLength = CMBlockBufferGetDataLength(blockBuffer)
@@ -70,12 +108,19 @@ private final class SampleBufferWriter: NSObject, AVCaptureAudioDataOutputSample
         }
         guard copyStatus == kCMBlockBufferNoErr else { return }
 
-        try? appender.appendPCMData(pcmData)
+        if let appender {
+            try? appender.appendPCMData(pcmData)
 
-        let now = Date()
-        if now.timeIntervalSince(lastFlushDate) >= 2.0 {
-            try? appender.flushHeader()
-            lastFlushDate = now
+            let now = Date()
+            if now.timeIntervalSince(lastFlushDate) >= 2.0 {
+                try? appender.flushHeader()
+                lastFlushDate = now
+            }
+        } else if isBuffering {
+            if pendingByteCount + pcmData.count <= Self.maxBufferedBytes {
+                pendingBuffers.append(pcmData)
+                pendingByteCount += pcmData.count
+            }
         }
     }
 }
@@ -162,37 +207,17 @@ final class AudioRecorder {
         guard isMicrophoneAuthorized else {
             throw AudioRecorderError.microphonePermissionDenied
         }
+
+        // Refresh live CoreAudio device list before checking whether a pinned mic is connected.
+        devices.refresh()
         if devices.isPinnedDeviceDisconnected {
             throw AudioRecorderError.pinnedDeviceDisconnected
         }
 
-        devices.refresh()
-        guard let captureDevice = resolveCaptureDevice() else {
-            throw AudioRecorderError.noInputDevice
-        }
+        let captureDevice = try resolveCaptureDevice()
 
-        try store.ensureDirectory(for: profile)
-
-        let isResuming: Bool
-        let targetURL: URL
-        if state == .paused, let existing = currentFileURL {
-            isResuming = true
-            targetURL = existing
-        } else {
-            isResuming = false
-            targetURL = store.makeSessionFileURL(profile: profile)
-            currentFileURL = targetURL
-            segments = 0
-            accumulatedDuration = 0
-        }
-
-        let appender = try WavAppender(fileURL: targetURL, profile: profile)
-        if isResuming && appender.dataByteCount > 0 {
-            try appender.appendSilence(milliseconds: 250)
-            try appender.flushHeader()
-        }
-        try store.updateLatestSymlink(to: targetURL, profile: profile)
-
+        // Configure and start AVCaptureSession before creating a new WAV file, appending
+        // pause silence, updating latest.wav, or mutating currentFileURL/recorder state.
         let session = AVCaptureSession()
         session.beginConfiguration()
 
@@ -201,13 +226,11 @@ final class AudioRecorder {
             input = try AVCaptureDeviceInput(device: captureDevice)
         } catch {
             session.commitConfiguration()
-            try? appender.close()
             throw AudioRecorderError.sessionSetupFailed(error.localizedDescription)
         }
 
         guard session.canAddInput(input) else {
             session.commitConfiguration()
-            try? appender.close()
             throw AudioRecorderError.sessionSetupFailed("Cannot attach microphone \(captureDevice.localizedName).")
         }
         session.addInput(input)
@@ -226,29 +249,80 @@ final class AudioRecorder {
 
         guard session.canAddOutput(output) else {
             session.commitConfiguration()
-            try? appender.close()
             throw AudioRecorderError.sessionSetupFailed("Cannot attach audio data output.")
         }
         session.addOutput(output)
         session.commitConfiguration()
 
-        let initialDuration = appender.durationSeconds
-        writer.open(appender: appender)
+        writer.beginBuffering()
         installRuntimeErrorObserver(for: session)
 
         session.startRunning()
         guard session.isRunning else {
             removeRuntimeErrorObserver()
-            _ = writer.closeAndFlush()
+            session.stopRunning()
+            writer.discardBuffered()
             throw AudioRecorderError.sessionSetupFailed("Capture session did not start.")
         }
 
-        self.captureSession = session
-        self.segments += 1
-        self.accumulatedDuration = initialDuration
-        self.segmentStartDate = Date()
-        self.state = .recording
-        onStateChanged?()
+        let isResuming: Bool
+        let targetURL: URL
+        if state == .paused, let existing = currentFileURL {
+            isResuming = true
+            targetURL = existing
+        } else {
+            isResuming = false
+            targetURL = store.makeSessionFileURL(profile: profile)
+        }
+
+        let latestLinkURL = store.latestSymlinkURL(for: profile)
+        let previousLatestDestination = try? FileManager.default.destinationOfSymbolicLink(atPath: latestLinkURL.path)
+
+        var openedAppender: WavAppender?
+        var createdNewFile = false
+        var updatedSymlink = false
+
+        do {
+            try store.ensureDirectory(for: profile)
+            let fileExistedBefore = FileManager.default.fileExists(atPath: targetURL.path)
+            let appender = try WavAppender(fileURL: targetURL, profile: profile)
+            openedAppender = appender
+            createdNewFile = !isResuming && !fileExistedBefore
+
+            try store.updateLatestSymlink(to: targetURL, profile: profile)
+            updatedSymlink = true
+
+            if isResuming && appender.dataByteCount > 0 {
+                try appender.appendSilence(milliseconds: 250)
+                try appender.flushHeader()
+            }
+
+            let initialDuration = try writer.openAndDrain(appender: appender)
+
+            self.captureSession = session
+            if isResuming {
+                self.segments += 1
+            } else {
+                self.currentFileURL = targetURL
+                self.segments = 1
+            }
+            self.accumulatedDuration = initialDuration
+            self.segmentStartDate = Date()
+            self.state = .recording
+            onStateChanged?()
+        } catch {
+            removeRuntimeErrorObserver()
+            session.stopRunning()
+            writer.discardBuffered()
+            try? openedAppender?.close()
+            if createdNewFile {
+                try? FileManager.default.removeItem(at: targetURL)
+            }
+            if updatedSymlink {
+                restoreLatestSymlink(to: previousLatestDestination, profile: profile)
+            }
+            throw error
+        }
     }
 
     /// Pauses capture, completely releases the microphone, and flushes a valid WAV header to disk.
@@ -297,11 +371,41 @@ final class AudioRecorder {
         onStateChanged?()
     }
 
-    private func resolveCaptureDevice() -> AVCaptureDevice? {
+    private func resolveCaptureDevice() throws -> AVCaptureDevice {
+        if let pinnedUID = devices.pinnedDeviceUID {
+            // Never silently fall back to Built-in/System Default when a specific mic is pinned.
+            guard !devices.isPinnedDeviceDisconnected,
+                  let matched = AVCaptureDevice(uniqueID: pinnedUID) else {
+                throw AudioRecorderError.pinnedDeviceDisconnected
+            }
+            return matched
+        }
         if let uid = devices.activeDevice?.uid, let matched = AVCaptureDevice(uniqueID: uid) {
             return matched
         }
-        return AVCaptureDevice.default(for: .audio)
+        if let fallback = AVCaptureDevice.default(for: .audio) {
+            return fallback
+        }
+        throw AudioRecorderError.noInputDevice
+    }
+
+    private func restoreLatestSymlink(to previousDestination: String?, profile: RecordingProfile) {
+        let fm = FileManager.default
+        let dir = store.directory(for: profile)
+        let linkURL = store.latestSymlinkURL(for: profile)
+        guard let dest = previousDestination else {
+            try? fm.removeItem(at: linkURL)
+            return
+        }
+        let tmpLink = dir.appendingPathComponent(".latest.wav.restore.\(UUID().uuidString)")
+        do {
+            try fm.createSymbolicLink(atPath: tmpLink.path, withDestinationPath: dest)
+            if rename(tmpLink.path, linkURL.path) != 0 {
+                try? fm.removeItem(at: tmpLink)
+            }
+        } catch {
+            try? fm.removeItem(at: tmpLink)
+        }
     }
 
     private func teardownSessionAndFlush() {
